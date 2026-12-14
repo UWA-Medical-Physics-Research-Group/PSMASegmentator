@@ -96,6 +96,10 @@ def main():
         "-exp_segs", "--expand_segmentations", required=False, action="store_true",
         help="Expand segmentations during post-processing."
     )
+    parser.add_argument(
+        "-iso", "--isocontour_percentage", required=False, type=float, default=None,
+        help="Expand segmentations using isocontour percentage method. Specify the expansion percentage (e.g., 41). Replaces the default iterative expansion behavior."
+    )
     parser.add_argument("-save_probs", "--save_probabilities", required=False, action="store_true",
         help="Save probability maps for each class in addition to the final segmentation."
     )
@@ -237,6 +241,7 @@ def main():
                 organ_dir = args.organ_dir,
                 suv_thresh = args.suv_threshold,
                 exp_segs = args.expand_segmentations,
+                iso_percent = args.isocontour_percentage,
                 save_probs = args.save_probabilities,
                 use_folds = (
                     tuple("all" if fold == "all" else int(fold) for fold in args.use_folds)

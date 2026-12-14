@@ -19,6 +19,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 NB: This software is intended for RESEARCH PURPOSES ONLY.
 """
+from tabnanny import verbose
 import warnings
 warnings.filterwarnings("ignore", category=UserWarning, message=".*pkg_resources is deprecated.*", module=".*TotalSegmentator.*")
 
@@ -317,11 +318,129 @@ totalseg_labels_and_regions = {
     }
 }
 
+EXPANSION_EXCLUDED_LABELS = {
+    # kidneys / urinary tract
+    2,   # kidney_right
+    3,   # kidney_left
+    21,  # urinary_bladder
+    23,  # kidney_cyst_left
+    24,  # kidney_cyst_right
+
+    # prostate
+    22,  # prostate
+
+    # GI tract
+    18,  # small_bowel
+    19,  # duodenum
+    20,  # colon
+
+    # hepatobiliary
+    4,   # gallbladder
+    5,   # liver
+
+    # other variable physiologic uptake
+    6,   # stomach
+    7,   # pancreas
+    17,  # thyroid_gland
+
+    # additional
+    90,  # brain (mainly preventing glandular expansion)
+}
+
 ## LESION EXPANSION ##
+
+# Helper function for organ-aware expansion: get the primary organ label for a given lesion component
+def get_component_constraints(
+    comp_mask,
+    organ_total,
+    excluded_expansion_mask,
+    pet_shape,
+):
+    """
+    Determine the primary organ and organ-based constraints for a lesion component.
+    """
+
+    # Determine primary organ
+    if organ_total is not None:
+
+        organ_labels_in_comp = organ_total[comp_mask]
+        if organ_labels_in_comp.size > 0:
+            unique_labels, counts = np.unique(
+                organ_labels_in_comp,
+                return_counts=True
+            )
+            non_zero_mask = unique_labels > 0
+
+            if np.any(non_zero_mask):
+                primary_organ = unique_labels[non_zero_mask][
+                    np.argmax(counts[non_zero_mask])]
+            else:
+                primary_organ = 0
+        else:
+            primary_organ = 0
+    else:
+        primary_organ = 0
+
+    # Lesions originating in excluded physiologic uptake structures
+    skip_expansion = (
+        primary_organ in EXPANSION_EXCLUDED_LABELS
+    )
+
+    # No organ map available
+    if organ_total is None:
+        forbidden = np.zeros(
+            pet_shape,
+            dtype=bool
+        )
+        organ_constraint = np.ones(
+            pet_shape,
+            dtype=bool
+        )
+        return (
+            primary_organ,
+            skip_expansion,
+            forbidden,
+            organ_constraint,
+        )
+
+    # Lesion within an organ
+    if primary_organ > 0:
+        organ_constraint = (
+            organ_total == primary_organ
+        )
+        forbidden = (
+            ((organ_total > 0) &
+             (organ_total != primary_organ))
+            |
+            excluded_expansion_mask
+        )
+
+    # Lesion in background
+    else:
+        organ_constraint = (
+            organ_total == 0
+        )
+        forbidden = (
+            (organ_total > 0)
+            |
+            excluded_expansion_mask
+        )
+
+    return (
+        primary_organ,
+        skip_expansion,
+        forbidden,
+        organ_constraint,
+    )
 
 # Connected Component Analysis with organ-aware Fast Marching expansion from SUVmax voxel
 
-def run_cca_fast_marching(lesion_mask, pet_image, organ_total, suv_threshold, local_thresh_ratio=0.5):
+def run_cca_fast_marching(lesion_mask, 
+                          pet_image, 
+                          organ_total, 
+                          suv_threshold,
+                          excluded_expansion_mask,
+                          local_thresh_ratio=0.5):
     """
     Identifies connected components and applies organ-aware Fast Marching expansion from SUVmax voxel.
     
@@ -361,6 +480,11 @@ def run_cca_fast_marching(lesion_mask, pet_image, organ_total, suv_threshold, lo
                 primary_organ = 0
         else:
             primary_organ = 0
+
+        # Never allow expansion of lesions originating within physiologic high-uptake structures
+        if primary_organ in EXPANSION_EXCLUDED_LABELS:
+            result |= comp_mask
+            continue
             
         # Create organ constraint mask: allow expansion only within same organ or background
         if organ_total is not None and primary_organ > 0:
@@ -372,10 +496,26 @@ def run_cca_fast_marching(lesion_mask, pet_image, organ_total, suv_threshold, lo
                 organ_constraint = (organ_total == 0)
             else:
                 organ_constraint = np.ones_like(pet_image, dtype=bool)
+
+        # (
+        #     primary_organ,
+        #     skip_expansion,
+        #     _,
+        #     organ_constraint,
+        # ) = get_component_constraints(
+        #     comp_mask,
+        #     organ_total,
+        #     excluded_expansion_mask,
+        #     pet_image.shape,
+        # )
+        
+        # if skip_expansion:
+        #     result |= comp_mask
+        #     continue
         
         # Extract SUV values inside the component
-        comp_suv = pet_image * comp_mask
-        max_suv = float(np.max(comp_suv))
+        lesion_suvs = pet_image[comp_mask]
+        max_suv = float(np.max(lesion_suvs))
         if max_suv <= 0 or np.isnan(max_suv):
             continue
 
@@ -387,7 +527,10 @@ def run_cca_fast_marching(lesion_mask, pet_image, organ_total, suv_threshold, lo
         
         # Label thresholded regions
         thr_labeled, thr_n = label(thr_mask, structure=struct)
-        seed_idx = np.unravel_index(np.argmax(comp_suv), comp_suv.shape)
+        seed_idx = np.argwhere(comp_mask)[
+            np.argmax(lesion_suvs)
+        ]
+        seed_idx = tuple(seed_idx)
         seed_label = thr_labeled[seed_idx]
         
         if seed_label == 0:
@@ -416,7 +559,7 @@ def find_liver_reference_uptake(liver_mask, pet_image):
 
 # Watershed filtering to segment contiguous high-uptake regions
 
-def watershed_filtering(pet_image, percentile=99):
+def watershed_filtering(pet_image, percentile):
     """
     Applies watershed filtering to PET image to segment contiguous high-uptake regions.
     """
@@ -436,14 +579,57 @@ def watershed_filtering(pet_image, percentile=99):
 
     return labeled
 
+def apply_suvmax_isocontour(
+    comp,
+    pet_image,
+    forbidden,
+    watershed_zone,
+    iso_percent,
+    struct,
+):
+    """
+    Expand/contract a lesion component to a given SUVmax isocontour while accounting for forbidden regions and watershed constraints.
+    """
+    lesion_suvmax = np.max(pet_image[comp])
+
+    if lesion_suvmax <= 0 or np.isnan(lesion_suvmax):
+        return comp.copy()
+
+    iso_threshold = lesion_suvmax * (iso_percent / 100.0)
+    iso_threshold_mask = (
+        (pet_image >= iso_threshold)
+        & (~forbidden)
+        & watershed_zone
+    )
+    iso_labeled, _ = label(
+        iso_threshold_mask,
+        structure=struct
+    )
+    overlapping_labels = np.unique(
+        iso_labeled[comp]
+    )
+    overlapping_labels = overlapping_labels[
+        overlapping_labels > 0
+    ]
+    if overlapping_labels.size > 0:
+        return np.isin(
+            iso_labeled,
+            overlapping_labels
+        )
+    return comp.copy()
+
 # Organ-aware lesion expansion with triple constraints
 
 def expand_lesion_segmentation(lesion_mask, 
                                 pet_image, 
                                 organ_total, 
                                 suv_threshold, 
+                                excluded_expansion_mask,
                                 max_volume_factor=2.0,
-                                watershed_labels=None):
+                                watershed_labels=None,
+                                iso_percent=None,
+                                case_name=None,
+                                verbose=False):
     """
     Expands lesion mask with triple constraints to prevent over-expansion:
     
@@ -456,6 +642,7 @@ def expand_lesion_segmentation(lesion_mask,
     - Build forbidden mask: disallow expansion into different organs
     - Apply SUV threshold constraint
     - Apply watershed region constraint (if provided)
+    - Expand/contract to given isocontour percent of SUVmax (if provided; in place of below expansion)
     - Iteratively dilate until volume limit or no valid candidates remain
     """
     from scipy.ndimage import binary_dilation
@@ -470,54 +657,105 @@ def expand_lesion_segmentation(lesion_mask,
     
     lesion_labeled, ncomp = label(lesion_mask, structure=struct)
     final = np.zeros_like(lesion_mask, dtype=bool)
+
+    # Pre-compute SUV threshold mask for #efficiency #yolo
+    suv_threshold_mask = pet_image >= suv_threshold
     
-    for cid in range(1, ncomp + 1):
+    for cid in tqdm(range(1, ncomp + 1), desc=f"Expanding lesion components for case {case_name}", unit="lesion"):
         comp = lesion_labeled == cid
-        orig_vol = np.sum(comp)
-        if orig_vol == 0:
+        
+        # # Identify which organ this component is primarily in
+        # if organ_total is not None:
+        #     organ_labels_in_comp = organ_total[comp]
+        #     if organ_labels_in_comp.size > 0:
+        #         unique_labels, counts = np.unique(organ_labels_in_comp, return_counts=True)
+        #         non_zero_mask = unique_labels > 0
+        #         if np.any(non_zero_mask):
+        #             primary_organ = unique_labels[non_zero_mask][np.argmax(counts[non_zero_mask])]
+        #         else:
+        #             primary_organ = 0  # Component is in background
+        #     else:
+        #         primary_organ = 0
+        # else:
+        #     primary_organ = 0
+
+        # # Never allow expansion of lesions originating within physiologic high-uptake structures
+        # if primary_organ in EXPANSION_EXCLUDED_LABELS:
+        #     final |= comp
+        #     continue
+
+        # # Build forbidden mask: forbid expansion into DIFFERENT organs
+        # if organ_total is None:
+        #     forbidden = np.zeros_like(pet_image, dtype=bool)
+        # else:
+        #     if primary_organ > 0:
+        #         # Lesion is in an organ: forbid expansion into different organs (but allow same organ + background)
+        #         forbidden = np.logical_or(
+        #             np.logical_and(
+        #                 organ_total > 0, # only consider voxels that are in some organ
+        #                 organ_total != primary_organ # forbid if not the same organ
+        #             ),
+        #             excluded_expansion_mask # also forbid expansion into physiologic high-uptake structures
+        #         )
+        #     else: # Lesion is in background: forbid expansion into ANY organ
+        #         forbidden = np.logical_or(organ_total > 0, 
+        #                                 excluded_expansion_mask
+        #                             )
+
+        (
+            primary_organ,
+            skip_expansion,
+            forbidden,
+            _,
+        ) = get_component_constraints(
+            comp,
+            organ_total,
+            excluded_expansion_mask,
+            pet_image.shape,
+        )
+
+        if skip_expansion:
+            final |= comp
             continue
-        max_voxels = int(max_volume_factor * orig_vol)
-        
-        # Identify which organ this component is primarily in
-        if organ_total is not None:
-            organ_labels_in_comp = organ_total[comp]
-            if organ_labels_in_comp.size > 0:
-                unique_labels, counts = np.unique(organ_labels_in_comp, return_counts=True)
-                non_zero_mask = unique_labels > 0
-                if np.any(non_zero_mask):
-                    primary_organ = unique_labels[non_zero_mask][np.argmax(counts[non_zero_mask])]
-                else:
-                    primary_organ = 0  # Component is in background
-            else:
-                primary_organ = 0
-        else:
-            primary_organ = 0
-        
-        # Build forbidden mask: forbid expansion into DIFFERENT organs
-        if organ_total is None:
-            forbidden = np.zeros_like(pet_image, dtype=bool)
-        elif primary_organ > 0:
-            # Lesion is in an organ: forbid expansion into different organs (but allow same organ + background)
-            forbidden = np.logical_and(organ_total > 0, organ_total != primary_organ)
-        else:
-            # Lesion is in background: forbid expansion into ANY organ
-            forbidden = (organ_total > 0)
         
         # Watershed constraint: only expand within connected high-uptake regions
         if watershed_labels is not None:
             overlapping_watershed_labels = np.unique(watershed_labels[comp])
             overlapping_watershed_labels = overlapping_watershed_labels[overlapping_watershed_labels > 0]
             
-            if len(overlapping_watershed_labels) > 0:
+            if overlapping_watershed_labels.size > 0:
                 watershed_zone = np.isin(watershed_labels, overlapping_watershed_labels)
             else:
                 watershed_zone = np.ones_like(lesion_mask, dtype=bool)
         else:
             watershed_zone = np.ones_like(lesion_mask, dtype=bool)
+
+        # If isocontour percent is provided, contract/expand to that SUVmax isocontour
+        # Note: currently ignore the max_voxels calculation as based on PET intensity, not volume.
+        if iso_percent is not None:
+
+            current = apply_suvmax_isocontour(
+                comp=comp,
+                pet_image=pet_image,
+                forbidden=forbidden,
+                watershed_zone=watershed_zone,
+                iso_percent=iso_percent,
+                struct=struct,
+            )
+
+            final |= current
+            continue # Skip the iterative expansion if isocontour is applied
         
         # Iterative expansion with all constraints
         current = comp.copy()
         iterations = 0
+
+        # Compute original volume and max allowed volume for this component
+        orig_vol = np.sum(comp)
+        if orig_vol == 0:
+            continue
+        max_voxels = int(max_volume_factor * orig_vol)
+
         while True:
             iterations += 1
             
@@ -527,11 +765,11 @@ def expand_lesion_segmentation(lesion_mask,
             
             # Apply triple constraints:
             # 1. SUV threshold
-            candidate = np.logical_and(candidate, pet_image >= suv_threshold)
+            candidate &= suv_threshold_mask
             # 2. Organ boundary (no crossing into different organs)
-            candidate = np.logical_and(candidate, np.logical_not(forbidden))
+            candidate &= ~forbidden
             # 3. Watershed regions (stay within contiguous high-uptake areas)
-            candidate = np.logical_and(candidate, watershed_zone)
+            candidate &= watershed_zone
             
             # Add candidates
             new = np.logical_or(current, candidate)
@@ -548,7 +786,7 @@ def expand_lesion_segmentation(lesion_mask,
             if iterations > 50:
                 break
         
-        final = np.logical_or(final, current)
+        final |= current
     
     return final.astype(np.uint8)
 
@@ -560,11 +798,12 @@ def expand_segmentations(
     ct_map,
     pet_map,
     *,
-    max_volume_factor=3.5,
+    max_volume_factor=3.0, # updated from 3.5
     local_thresh_ratio=0.8,
     suv_default=3.0,
     watershed_percentile=99.2,
     watershed=True,
+    iso_percent=None,
     output_pred_dir_expanded=None,
     overwrite=False,
     verbose=False
@@ -577,8 +816,8 @@ def expand_segmentations(
     1. **CCA + Region Growing**: Expand from SUVmax voxel using adaptive threshold
     2. **Organ Boundaries**: Never cross into different organs (liver mets stay in liver, etc.)
     3. **Watershed Filtering**: Stay within contiguous high-uptake PET regions (optional)
-    4. **Volume Limiting**: Cap expansion to prevent full organ takeover
-
+    4. **Volume Limiting**: Cap expansion to prevent full organ takeover (iterative expansion only)
+    5. **Isocontour**: Apply isocontour expansion to the segmentations (optional)
     Parameters:
     - lesion_dir: Directory containing predicted lesion NIfTI files.
     - organ_dir: Directory containing TotalSegmentator organ NIfTI files.
@@ -589,6 +828,7 @@ def expand_segmentations(
     - suv_default: Fallback SUV threshold when liver/aorta references are missing.
     - watershed_percentile: Percentile used for high-uptake coarse regions.
     - watershed: If True, apply watershed constraint to keep expansion within contiguous hotspots.
+    - iso_percent: Percentage of lesion SUVmaxfor applying isocontour expansion to the segmentations (optional).
     - output_pred_dir_expanded: Output directory for expanded segmentations. If None, uses lesion_dir with '_expanded' suffix.
     - overwrite: If True, overwrite existing expanded segmentations.
     - verbose: If True, print progress messages.
@@ -596,6 +836,12 @@ def expand_segmentations(
 
     if output_pred_dir_expanded is None:
         output_pred_dir_expanded = lesion_dir.rstrip(os.sep) + "_expanded"
+        if iso_percent is not None:
+            output_pred_dir_expanded += f"_iso_{iso_percent:g}".replace('.', 'p')
+            logging.info(f"Applying SUVmax isocontour expansion at {iso_percent}% of SUVmax.")
+        else:
+            # output_pred_dir_expanded += f"_vol_{max_volume_factor:g}".replace('.', 'p')
+            logging.info(f"Applying iterative expansion with max volume factor {max_volume_factor}.")
     os.makedirs(output_pred_dir_expanded, exist_ok=True)
 
     for file_name in tqdm(os.listdir(lesion_dir), desc="Expanding segmentations"):
@@ -610,18 +856,18 @@ def expand_segmentations(
         if os.path.exists(out_path):
             if not overwrite:
                 # Skip processing if output already exists
-                print(f"Skipping already-expanded case: {case_name} at {out_path}")
+                logging.info(f"Skipping already-expanded case: {case_name} at {out_path}")
                 continue
             else:
                 if verbose:
-                    print(f"Overwriting already-expanded case: {case_name} at {out_path}")
+                    logging.info(f"Overwriting already-expanded case: {case_name} at {out_path}")
 
         # Retrieve CT and PET paths from maps
         ct_path = ct_map.get(case_name)
         pet_path = pet_map.get(case_name)
 
         if not pet_path or not ct_path or not os.path.exists(pet_path) or not os.path.exists(ct_path):
-            print(f"Missing PET/CT for case {case_name}")
+            logging.info(f"Missing PET/CT for case {case_name}")
             continue
 
         lesion_img = nib.load(lesion_path)
@@ -684,32 +930,55 @@ def expand_segmentations(
         # If still no threshold, use conservative default
         if suv_threshold is None:
             suv_threshold = float(suv_default)
-            print(f"[INFO] Liver and aorta masks missing or empty for {case_name}; using fallback SUV threshold = {suv_threshold}")
+            logging.info(f"Warning: Liver and aorta masks missing or empty for {case_name}; using fallback SUV threshold = {suv_threshold}")
+
+        if organ_total_data is not None:
+            excluded_expansion_mask = np.isin( # same for every component, so compute once
+                organ_total_data,
+                EXPANSION_EXCLUDED_LABELS
+            )
+        else:
+            excluded_expansion_mask = np.zeros_like(pet_image, dtype=bool)
 
         # STEP 1: CCA + Fast Marching with organ awareness
-        expanded_mask = run_cca_fast_marching(lesion_mask, pet_image, organ_total_data, suv_threshold, local_thresh_ratio=local_thresh_ratio)
+        if verbose:
+            logging.info(f"Running CCA + Fast Marching expansion for case: {case_name} with SUV threshold {suv_threshold:.2f}")
+        expanded_mask = run_cca_fast_marching(lesion_mask, 
+                                              pet_image, 
+                                              organ_total_data, 
+                                              suv_threshold, 
+                                              excluded_expansion_mask,
+                                              local_thresh_ratio=local_thresh_ratio)
 
         # STEP 2: Watershed filtering (optional) - identifies contiguous high-uptake regions
+        if verbose:
+            logging.info(f"Running Watershed filtering for case: {case_name}")
         if watershed:
             watershed_labels = watershed_filtering(pet_image, percentile=watershed_percentile)
         else:
             watershed_labels = None
 
         # STEP 3: Constrained iterative expansion with organ boundaries + volume limits + watershed
+        if verbose:
+            logging.info(f"Running expansion for case: {case_name}")
         final_mask = expand_lesion_segmentation(expanded_mask, 
                                                 pet_image, 
                                                 organ_total_data, 
                                                 suv_threshold, 
+                                                excluded_expansion_mask,
                                                 max_volume_factor=max_volume_factor,
-                                                watershed_labels=watershed_labels)
+                                                watershed_labels=watershed_labels,
+                                                iso_percent=iso_percent,
+                                                case_name=case_name,
+                                                verbose=verbose)
 
         # Save final expanded segmentation into the chosen output directory
         try:
             final_img = nib.Nifti1Image(final_mask.astype(np.uint8), affine=lesion_img.affine, header=lesion_img.header)
             nib.save(final_img, out_path)
-            # print(f"Processed and saved expanded segmentation for case: {case_name} -> {out_name}")
+            # logging.info(f"Processed and saved expanded segmentation for case: {case_name} -> {out_name}")
         except Exception as e:
-            print(f"Warning: Failed to save expanded segmentation for {case_name}: {e}")
+            logging.error(f"Warning: Failed to save expanded segmentation for {case_name}: {e}")
     return output_pred_dir_expanded
 
 
@@ -724,14 +993,14 @@ def apply_suv_threshold(pet_map,
     for seg_file in seg_files:
         seg_path = os.path.join(output_pred_dir, seg_file)
         if verbose:
-            print(f"Processing segmentation file: {shorten_path(seg_path)}")
+            logging.info(f"Processing segmentation file: {shorten_path(seg_path)}")
         seg_img = nib.load(seg_path)
         seg_data = seg_img.get_fdata()
 
         seg_base = os.path.splitext(os.path.splitext(seg_file)[0])[0]
         pt_path = pet_map.get(seg_base)
         if not pt_path or not os.path.exists(pt_path):
-            print(f"Warning: Corresponding PET image not found for {shorten_path(seg_file)} in {pt_path}. Skipping.")
+            logging.info(f"Warning: Corresponding PET image not found for {shorten_path(seg_file)} in {pt_path}. Skipping.")
             continue
         pt_img = nib.load(pt_path)
         pt_data = pt_img.get_fdata()
@@ -749,9 +1018,9 @@ def apply_suv_threshold(pet_map,
             os.makedirs(backup_dir, exist_ok=True)
             backup_path = os.path.join(backup_dir, seg_file)
             if os.path.exists(backup_path):
-                print(f"Backup already exists at {shorten_path(backup_path)}. Skipping backup.")
+                logging.info(f"Backup already exists at {shorten_path(backup_path)}. Skipping backup.")
             else:
-                print(f"Moving original segmentation to backup folder: {shorten_path(backup_path)}")
+                logging.info(f"Moving original segmentation to backup folder: {shorten_path(backup_path)}")
                 os.rename(seg_path, backup_path)  # move original to backup folder
 
         nib.save(new_seg_img, seg_path)
@@ -895,8 +1164,11 @@ def seg_to_rtstruct(output_pred_dir,
         print(f"Warning: Could not write RTSTRUCT skip CSV to {rtstruct_dir}: {e}")
 
 ## Generate organ segmentations using TotalSegmentator ##
-def generate_organ_segmentations(ct_map, organ_dir, 
-                                    device, fast, verbose):
+def generate_organ_segmentations(ct_map, 
+                                    organ_dir, 
+                                    device, 
+                                    fast, 
+                                    verbose):
     if not device == 'cpu':
         device = 'gpu'
 
@@ -946,8 +1218,8 @@ def generate_organ_segmentations(ct_map, organ_dir,
             "-d", device
         ]
         if fast:
-            command.append("--fast")
-            print("Running TotalSegmentator in 'fast' mode.")
+            command.append(f"--fastest")
+            print(f"Running TotalSegmentator in 'fastest' mode.")
         # If running on Windows, reduce saving threads to 1 and use force_split:
         if os.name == 'nt':
             command.append("--nr_thr_saving")
@@ -1747,6 +2019,7 @@ def post_process(
         device,
         suv_thresh,
         exp_segs,
+        iso_percent,
         fast,
         verbose,
         overwrite,
@@ -1820,19 +2093,23 @@ def post_process(
         logging.info(f"Using user-specified organ segmentation directory: {shorten_path(organ_dir)}")
     os.makedirs(organ_dir, exist_ok=True)
     # Generate organ segmentations for each case in ct_map
-    generate_organ_segmentations(ct_map, organ_dir,
-                                    device, fast, verbose)
+    generate_organ_segmentations(ct_map, 
+                                    organ_dir,
+                                    device, 
+                                    fast, 
+                                    verbose)
     
     # SEGMENTATION EXPANSION
-    if exp_segs:
+    if exp_segs or iso_percent is not None: # Default iterative expansion if exp_segs is True, or iso_percent expansion if specified
         logging.info(f"Expanding segmentation outputs in {output_pred_dir}")
         output_pred_dir_expanded = expand_segmentations(
                                         lesion_dir=output_pred_dir,
                                         organ_dir=organ_dir,
                                         ct_map=ct_map,
                                         pet_map=pet_map,
+                                        iso_percent=iso_percent, # only used if exp_segs is True
+                                        verbose=verbose,
                                         overwrite=overwrite,
-                                        verbose=verbose
                                     )
     else:
         output_pred_dir_expanded = None # Not used if not expanding
