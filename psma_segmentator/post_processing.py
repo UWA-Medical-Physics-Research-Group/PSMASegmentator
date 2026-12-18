@@ -2014,7 +2014,7 @@ def post_process(
         output_pred_dir, # location of model's predictions
         organ_dir, # location of organ segmentations
         liver_model_path, # path to liver disease classification model
-        rtstruct_processing, # whether to do RTSTRUCT conversion
+        rtstruct_outputs, # whether to do RTSTRUCT conversion
         ct_dicom_case_map, # for RTSTRUCT conversion (requires original DICOM)
         device,
         suv_thresh,
@@ -2075,7 +2075,7 @@ def post_process(
         lesion_results_json = "lesion_results.json"
 
     # RTSTRUCT CONVERSION
-    if rtstruct_processing:
+    if rtstruct_outputs:
         os.makedirs(rtstruct_dir, exist_ok=True)
         logging.info(f"Converting segmentations to RTSTRUCT format and saving to {rtstruct_dir}")
         seg_to_rtstruct(output_pred_dir,

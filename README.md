@@ -156,8 +156,12 @@ python -m psma_segmentator.cli -i INPUT_DIR [options]
     **Options:** `"cpu"`, `"cuda"` or `"cuda:n"` (where `n` is the GPU index)  
     **Default:** `"cuda"` if available.
 
-- `-rts`, `--rtstruct_processing`  
-    If True, will convert any found RTSTRUCTs to NIfTI and convert output NIfTIs  to RTSTRUCTs.  
+- `-rts_out`, `--rtstruct_outputs`  
+    If True, will convert output NIfTIs (originating from DICOM inputs) to RTSTRUCTs.  
+    **Default:** `False`
+
+- `-ref_pro`, `--reference_mask_processing`  
+    If True, will process reference masks in the input directory (in 'RTSTRUCT' or 'SEG' format) and convert them to NIfTI segmentations. Defaults to False.  
     **Default:** `False`
 
 - `-ppo`, `--preprocess_only`  
@@ -181,7 +185,7 @@ python -m psma_segmentator.cli -i INPUT_DIR [options]
     **Default:** `.../output_dir.parent/organ_segmentations`
 
 - `--fast`  
-    Use fast mode for inference. This uses the Fast (lightweight) version of PSMASegmentator, disables Test-Time Augmentation (TTA), and uses the `--fast` flag in TotalSegmentator for faster organ segmentation generation. Note that only the weights for the Fast model are downloaded/accessed from the given GitHub release when this flag is provided. Highly recommended for non-GPU accelerated inference.
+    Use fast mode for inference. This uses the Fastest (lightweight) version of PSMASegmentator, disables Test-Time Augmentation (TTA), and uses the `--fastest` flag in TotalSegmentator for considerably faster organ segmentation generation. Note that only the weights for the Fast model are downloaded/accessed from the given GitHub release when this flag is provided. Highly recommended for non-GPU accelerated inference.
     **Default:** `False`
 
 - `-f`, `--force`  

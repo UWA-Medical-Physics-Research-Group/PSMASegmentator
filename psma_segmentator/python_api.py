@@ -193,7 +193,8 @@ def psma_segmentator(input_dir: str = None,
                         token: str = None,
                         version: str = None,
                         device: str = "cuda" if torch.cuda.is_available() else "cpu",
-                        rtstruct_processing: bool = False,
+                        rtstruct_outputs: bool = False,
+                        ref_mask_processing: bool = False,
                         verbose: bool = False,
                         overwrite: bool = False,
                         preprocess_only: bool = False,
@@ -375,18 +376,20 @@ NB: This software is intended for RESEARCH PURPOSES ONLY.
     
     
     # Preprocess the input files
-    list_of_lists_prepro, list_of_lists_pred, ct_dicom_case_map = pre_process(input_path, 
+    list_of_lists_prepro, list_of_lists_pred, ct_dicom_case_map = pre_process(
+                                                input_path, 
                                                 input_ct,
                                                 input_pet,
-                                                rtstruct_processing, 
-                                                output_pred_dir=output_pred_dir,
-                                                output_prepro_dir=output_prepro_dir,
-                                                handling_dicoms=handling_dicoms,
-                                                handling_subdir_niftis=handling_subdir_niftis,
-                                                handling_flattened_niftis=handling_flattened_niftis,
-                                                handling_direct_niftis=handling_direct_niftis,
-                                                preprocess_only=preprocess_only,
-                                                verbose=verbose, overwrite=overwrite)
+                                                ref_mask_processing, 
+                                                output_pred_dir,
+                                                output_prepro_dir,
+                                                handling_dicoms,
+                                                handling_subdir_niftis,
+                                                handling_flattened_niftis,
+                                                handling_direct_niftis,
+                                                preprocess_only,
+                                                verbose=verbose, 
+                                                overwrite=overwrite)
 
     if preprocess_only:
         print("\nPre-processing complete. Pre-processed files are in: "
@@ -417,12 +420,12 @@ NB: This software is intended for RESEARCH PURPOSES ONLY.
         print(f"\nInitiating post-processing of segmentations in {shorten_path(output_pred_dir)}...")
         post_process(
             # output_prepro_dir=output_prepro_dir,
-            list_of_lists_prepro=list_of_lists_prepro,
-            output_pred_dir=output_pred_dir,
-            organ_dir=organ_dir,
-            liver_model_path=liver_model_path,
-            rtstruct_processing=rtstruct_processing,
-            ct_dicom_case_map=ct_dicom_case_map,
+            list_of_lists_prepro,
+            output_pred_dir,
+            organ_dir,
+            liver_model_path,
+            rtstruct_outputs,
+            ct_dicom_case_map,
             device=device,
             suv_thresh=suv_thresh,
             exp_segs=exp_segs,

@@ -77,9 +77,13 @@ def main():
         help="Directory containing organ segmentations for post-processing lesion classification. Defaults to .../output_dir.parent/organ_segmentations."
     )
     parser.add_argument(
-        "-rts", "--rtstruct_processing", required=False, action="store_true",
-        help="If True, will convert any found RTSTRUCTs to NIfTI and convert output NIfTIs to RTSTRUCTs. Defaults to False."
-    )        
+        "-rts_out", "--rtstruct_outputs", required=False, action="store_true",
+        help="If True, will convert output NIfTIs (originating from DICOMs) to RTSTRUCTs. Defaults to False."
+    )   
+    parser.add_argument(
+        "-ref_proc", "--reference_mask_processing", required=False, action="store_true",
+        help="If True, will process reference masks in the input directory (in 'RTSTRUCT' or 'SEG' format) and convert them to NIfTI segmentations. Defaults to False."
+    )     
     parser.add_argument(
         "-ppo", "--preprocess_only", required=False, action="store_true",
         help="Only perform preprocessing and save the preprocessed files. No segmentation will be performed."
@@ -235,7 +239,8 @@ def main():
                 token = args.personal_access_token,
                 version= args.version,
                 device = args.device,
-                rtstruct_processing = args.rtstruct_processing,
+                rtstruct_outputs = args.rtstruct_outputs,
+                ref_mask_processing = args.reference_mask_processing,
                 preprocess_only = args.preprocess_only,
                 disable_postprocessing = args.disable_postprocessing,
                 organ_dir = args.organ_dir,

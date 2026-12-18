@@ -25,6 +25,9 @@ import shutil
 import tempfile
 from pathlib import Path
 import pydicom
+import pydicom_seg #NB: changed reader.py and segmentation_dataset.py:
+# was: `from pydicom._storage_sopclass_uids import SegmentationStorage`
+# now: `from pydicom.uid import SegmentationStorage`
 from datetime import datetime
 import numpy as np
 import math
@@ -82,7 +85,14 @@ def save_middle_slice_png(np_volume, nifti_path,
 def resample_ct_to_pet(ct_path, pt_path, verbose):
     ct_img = sitk.ReadImage(ct_path)
     pt_img = sitk.ReadImage(pt_path)
-    resampled_ct = sitk.Resample(ct_img, pt_img)
+    resampled_ct = sitk.Resample(
+        ct_img,
+        pt_img,
+        sitk.Transform(),
+        sitk.sitkLinear,
+        -1000.0,
+        ct_img.GetPixelID()
+    )
     sitk.WriteImage(resampled_ct, ct_path)
 
     # Confirm resampling
@@ -90,16 +100,16 @@ def resample_ct_to_pet(ct_path, pt_path, verbose):
     if resampled_ct.GetSize() != pt_img.GetSize():
         raise RuntimeError(f"Resampling CT ({shorten_path(ct_path)}) to PET ({shorten_path(pt_path)}) failed: CT size {resampled_ct.GetSize()} does not match PET size {pt_img.GetSize()}")
 
-    # if verbose:
-    print(f"Resampled CT saved at {shorten_path(ct_path)} with shape {resampled_ct.GetSize()} to match PET shape {pt_img.GetSize()}")
-        # print(f"PET path: {shorten_path(pt_path)}")
+    if verbose:
+        print(f"Resampled CT saved at {shorten_path(ct_path)} with shape {resampled_ct.GetSize()} to match PET shape {pt_img.GetSize()}")
+
 
 # MAIN PRE-PROCESSING FUNCTION
 
 def pre_process(input_path, 
                 input_ct,
                 input_pet,
-                rtstruct_processing, 
+                ref_mask_processing, 
                 output_pred_dir,
                 output_prepro_dir,
                 handling_dicoms,
@@ -116,48 +126,57 @@ def pre_process(input_path,
         if not case_dirs:
             raise ValueError(f"No case directories found in {input_path}")
 
-        output_dir_structs = (input_path.parent / f"{input_path.name}_gt_lesion_segmentations") if rtstruct_processing else None
-        output_dir_gts = (input_path.parent / f"{input_path.name}_gt_ttb_segmentations") if rtstruct_processing else None
+        output_dir_structs = (input_path.parent / f"{input_path.name}_ref_lesion_segs") if ref_mask_processing else None
+        output_dir_ref_segs = (input_path.parent / f"{input_path.name}_ref_segs") if ref_mask_processing else None
 
-        # Unified logic for both DICOM and NIfTI subdir cases
+        # Unified discovery, with DICOM studies tracked independently.
         not_preprocessed_case_dirs, list_of_lists_already_prepro, ct_dicom_case_map = find_preprocessed(
             case_dirs,
             output_prepro_dir,
-            rtstruct_processing,
-            output_dir_gts,
+            ref_mask_processing,
+            output_dir_ref_segs,
             handling_dicoms,
             verbose
         )
         # print(f"not_preprocessed_case_dirs: {not_preprocessed_case_dirs}; list_of_lists_already_prepro: {list_of_lists_already_prepro}; ct_dicom_case_map: {ct_dicom_case_map}")
-        print(f"Cases needing preprocessing ({len(not_preprocessed_case_dirs)}): {[d.name for d in not_preprocessed_case_dirs]}")
-        print(f"Cases already preprocessed ({len(list_of_lists_already_prepro)}): {[Path(p[0]).stem.rsplit('_000', 1)[0] for p in list_of_lists_already_prepro]}")
+        if handling_dicoms:
+            pending_labels = [f"{case_dir.name}/{study_dir.name}" for case_dir, study_dir, _, _, _ in not_preprocessed_case_dirs]
+            print(f"Studies needing preprocessing ({len(not_preprocessed_case_dirs)}): {pending_labels}")
+            print(f"Studies already preprocessed ({len(list_of_lists_already_prepro)}): {[Path(p[0]).stem.rsplit('_000', 1)[0] for p in list_of_lists_already_prepro]}")
+        else:
+            print(f"Cases needing preprocessing ({len(not_preprocessed_case_dirs)}): {[d.name for d in not_preprocessed_case_dirs]}")
+            print(f"Cases already preprocessed ({len(list_of_lists_already_prepro)}): {[Path(p[0]).stem.rsplit('_000', 1)[0] for p in list_of_lists_already_prepro]}")
 
-        # 3. For post-processing, use all preprocessed cases
+        # For post-processing use all preprocessed cases
+        list_of_lists_newly_prepro = []
         if not_preprocessed_case_dirs:
             # Only process cases not yet preprocessed
             if handling_dicoms:
                 list_of_lists_newly_prepro = handle_dicoms(
                                                 not_preprocessed_case_dirs,
                                                 output_prepro_dir,
-                                                rtstruct_processing,
+                                                ref_mask_processing,
                                                 output_dir_structs,
-                                                output_dir_gts,
+                                                output_dir_ref_segs,
                                                 verbose,
                                                 overwrite,
                                                 delete_structs_dir=False)
             elif handling_subdir_niftis:
                 list_of_lists_newly_prepro = handle_subdir_niftis(not_preprocessed_case_dirs,
                                                             output_prepro_dir,
-                                                            rtstruct_processing,
-                                                            output_dir_gts,
+                                                            ref_mask_processing,
+                                                            output_dir_ref_segs,
                                                             verbose)
         else:
             list_of_lists_newly_prepro = []
         # print(f"newly_preprocessed: {list_of_lists_newly_prepro};")
-        print(f"Cases newly preprocessed ({len(list_of_lists_newly_prepro)}): {[Path(p[0]).stem.rsplit('_000', 1)[0] for p in list_of_lists_newly_prepro]}")
+        processed_label = "Studies" if handling_dicoms else "Cases"
+        print(f"{processed_label} newly preprocessed ({len(list_of_lists_newly_prepro)}): {[Path(p[0]).stem.rsplit('_000', 1)[0] for p in list_of_lists_newly_prepro]}")
         list_of_lists_prepro = list_of_lists_already_prepro + list_of_lists_newly_prepro
+        if handling_dicoms:
+            list_of_lists_prepro.sort(key=lambda pair: Path(pair[0]).name)
 
-        # 4. For prediction, process only cases needing prediction
+        # Process only cases needing prediction
         if preprocess_only:
             if verbose:
                 print("Pre-processing only; skipping inference candidate filtering.")
@@ -254,85 +273,125 @@ def pre_process(input_path,
 
 def find_preprocessed(case_dirs, 
                         output_prepro_dir, 
-                        rtstruct_processing, 
+                        ref_mask_processing, 
                         output_dir_gts, 
                         handling_dicoms,
                         verbose):
 
     if not case_dirs:
         print(f"No case directories to check.")
-        return []
+        return [], [], {}
+    
+    not_preprocessed_case_dirs = [] # populated differently depending on whether handling DICOMs or not
 
-    not_preprocessed_case_dirs = []
-    list_of_lists_already_prepro = []
+    if handling_dicoms:
+        list_of_lists_already_prepro = []
+        ct_dicom_case_map = {}
 
-    ct_dicom_case_map = defaultdict(list) # Map of case names to CT DICOM directories (only for DICOM input)
+        for case_dir in tqdm(sorted(case_dirs), desc="Checking studies for preprocessing"):
+            case_name = case_dir.name
+            study_dirs = sorted(d for d in case_dir.iterdir() if d.is_dir())
+            if not study_dirs and verbose:
+                print(f"No study directories found for case {case_name}.")
 
-    for case_dir in tqdm(case_dirs, desc="Checking cases for preprocessing"):
-        case_name = case_dir.name
-        ct_path = Path(output_prepro_dir) / f"{case_name}_0000.nii.gz"
-        pt_path = Path(output_prepro_dir) / f"{case_name}_0001.nii.gz"
+            for study_dir in study_dirs:
+                study_identifier = f"{case_name}_{study_dir.name}"
+                ct_path = Path(output_prepro_dir) / f"{study_identifier}_0000.nii.gz"
+                pt_path = Path(output_prepro_dir) / f"{study_identifier}_0001.nii.gz"
+                ref_mask_found = False
+                ref_mask_dirs = []
 
-        rtstruct_found = False
-
-        # Consolidated DICOM discovery for the case directory (robust to various layouts)
-        if handling_dicoms and rtstruct_processing:
-            # New get_dicom_dir_and_type returns a dict: modality -> [dir, ...]
-            dicom_map = get_dicom_dir_and_type(case_dir)
-            if dicom_map:
-                # If CT directories were found, take the first one for this case
-                ct_dirs = dicom_map.get('CT', [])
-                if ct_dirs:
-                    if case_name not in ct_dicom_case_map:
-                        ct_dicom_case_map[case_name] = ct_dirs[0]
+                if ref_mask_processing:
+                    dicom_map = get_dicom_dir_and_type(study_dir)
+                    ct_dirs = dicom_map.get("CT", [])
+                    if ct_dirs:
+                        ct_dicom_case_map[study_identifier] = ct_dirs[0]
                         if verbose:
-                            print(f"Mapped case {case_name} -> CT DICOM dir {shorten_path(ct_dirs[0])}")
+                            print(f"Mapped study {study_identifier} -> CT DICOM dir {shorten_path(ct_dirs[0])}")
 
-                # If any RTSTRUCT directories were found, mark rtstruct_found
-                rt_dirs = dicom_map.get('RTSTRUCT', [])
-                if rt_dirs:
-                    rtstruct_found = True
+                    ref_mask_dirs = dicom_map.get("RTSTRUCT", []) or dicom_map.get("SEG", [])
+                    ref_mask_found = bool(ref_mask_dirs)
                     if verbose:
-                        print(f"Found RTSTRUCT DICOM directory {shorten_path(rt_dirs[0])} for case {case_name}")
-            else:
-                if verbose:
-                    print(f"No DICOM directories detected for case {case_name}. GT generation will be skipped.")
+                        if ref_mask_found:
+                            print(f"Found {len(ref_mask_dirs)} reference mask DICOM directory(ies) for study {study_identifier}")
+                        else:
+                            print(f"No reference mask DICOM directory(ies) found for study {study_identifier} in {shorten_path(study_dir)}")
 
-        ct_done, pt_done, gt_done = confirm_already_preprocessed(
-            ct_path, 
-            pt_path, 
-            output_dir_gts,
-            case_name, 
-            rtstruct_found,
-            verbose
-        )
+                ct_done, pt_done, ref_mask_done = confirm_already_preprocessed(
+                                                    ct_path,
+                                                    pt_path,
+                                                    output_dir_gts,
+                                                    study_identifier,
+                                                    ref_mask_dirs,
+                                                    verbose,
+                                                )
 
-        if rtstruct_found:
-            needs_preprocessing = not (ct_done and pt_done and gt_done)
-        else:
+                needs_image_prepro = not (ct_done and pt_done)
+                needs_ref_mask_pro = ref_mask_found and not ref_mask_done
+
+                if needs_image_prepro or needs_ref_mask_pro:
+                    if verbose:
+                        print(
+                            f"Study {study_identifier}: "
+                            f"CT/PET preprocessing={needs_image_prepro}, "
+                            f"reference mask processing={needs_ref_mask_pro}"
+                        )
+                    not_preprocessed_case_dirs.append((
+                        case_dir,
+                        study_dir,
+                        study_identifier,
+                        needs_image_prepro,
+                        needs_ref_mask_pro
+                    ))
+                else:
+                    if verbose:
+                        print(f"Study {study_identifier} is fully preprocessed. Skipping.")
+                    list_of_lists_already_prepro.append([str(ct_path), str(pt_path)])
+
+        return not_preprocessed_case_dirs, list_of_lists_already_prepro, ct_dicom_case_map
+
+    else: # For non-DICOM cases, check for preprocessed NIfTI pairs
+        list_of_lists_already_prepro = []
+        ct_dicom_case_map = {}
+
+        for case_dir in tqdm(case_dirs, desc="Checking cases for preprocessing"):
+            case_name = case_dir.name
+            ct_path = Path(output_prepro_dir) / f"{case_name}_0000.nii.gz"
+            pt_path = Path(output_prepro_dir) / f"{case_name}_0001.nii.gz"
+
+            ct_done, pt_done, ref_mask_done = confirm_already_preprocessed(
+                ct_path, 
+                pt_path, 
+                output_dir_gts,
+                case_name, 
+                None,
+                verbose
+            )
+
             needs_preprocessing = not (ct_done and pt_done)
 
-        if needs_preprocessing:
-            if verbose:
-                print(f"Case {case_name} is NOT fully preprocessed. Will process.")
-            not_preprocessed_case_dirs.append(case_dir)
-        else:
-            if verbose:
-                print(f"Case {case_name} is fully preprocessed. Skipping.")
-            list_of_lists_already_prepro.append([str(ct_path), str(pt_path)])
-                            
+            if needs_preprocessing:
+                if verbose:
+                    print(f"Case {case_name} is NOT fully preprocessed. Will process.")
+                not_preprocessed_case_dirs.append(case_dir)
+            else:
+                if verbose:
+                    print(f"Case {case_name} is fully preprocessed. Skipping.")
+                list_of_lists_already_prepro.append([str(ct_path), str(pt_path)])
+                                
 
-    return not_preprocessed_case_dirs, list_of_lists_already_prepro, ct_dicom_case_map
+        return not_preprocessed_case_dirs, list_of_lists_already_prepro, ct_dicom_case_map
 
-def confirm_already_preprocessed(ct_path, 
-                                    pt_path, 
-                                    output_dir_gts, 
-                                    case_name, 
-                                    rtstruct_found,
-                                    verbose=False):
+def confirm_already_preprocessed(ct_path,
+                                 pt_path,
+                                 output_dir_gts,
+                                 case_name,
+                                 ref_mask_dirs=None,
+                                 verbose=False):
+
     ct_done = ct_path.exists()
     pt_done = pt_path.exists()
-    gt_done = False
+    ref_mask_done = False
 
     # Only check shape/spacing if both CT and PT exist
     match = True
@@ -344,29 +403,56 @@ def confirm_already_preprocessed(ct_path,
             pt_size = pt_img.GetSize()
             ct_spacing = ct_img.GetSpacing()
             pt_spacing = pt_img.GetSpacing()
+
             if verbose:
-                print(f"[INFO] {case_name}: CT size {ct_size}, spacing {ct_spacing}; PT size {pt_size}, spacing {pt_spacing}")
+                print(
+                    f"[INFO] {case_name}: CT size {ct_size}, spacing {ct_spacing}; "
+                    f"PT size {pt_size}, spacing {pt_spacing}"
+                )
             if ct_size != pt_size or ct_spacing != pt_spacing:
                 match = False
-                print(f"[Shape/Spacing Mismatch] {case_name}: CT size {ct_size}, spacing {ct_spacing} != PT size {pt_size}, spacing {pt_spacing}")
-                
+                print(
+                    f"[Shape/Spacing Mismatch] {case_name}: "
+                    f"CT size {ct_size}, spacing {ct_spacing} != "
+                    f"PT size {pt_size}, spacing {pt_spacing}"
+                )
         except Exception as e:
             match = False
             if verbose:
                 print(f"[Error] Could not read CT/PT for shape/spacing check: {e}")
-    if ct_done and pt_done and not match:
-        ct_done = pt_done = False
+        if not match:
+            ct_done = pt_done = False
 
-    if rtstruct_found: # Only check GT if RTSTRUCT processing is enabled and RTSTRUCT was found
-        gt_file = output_dir_gts / f"{case_name}.nii.gz"
-        gt_done = gt_file.exists() #and any(gt_dir.glob("*.nii.gz"))
+    # Check all expected reference masks
+    if ref_mask_dirs:
+        ref_mask_paths = [
+            Path(entry[0]) for entry in ref_mask_dirs
+        ]
+        distinguishers = extract_dir_distinguisher(ref_mask_paths)
+        expected_ref_mask_files = [
+            Path(output_dir_gts) / (
+                f"{case_name}_{distinguisher}.nii.gz"
+                if distinguisher
+                else f"{case_name}.nii.gz"
+            )
+            for distinguisher in distinguishers.values()
+        ]
+        ref_mask_done = all(
+            path.exists() for path in expected_ref_mask_files
+        )
         if verbose:
-            print(f"Checking GT at {shorten_path(gt_file)}: exists={gt_file.exists()}, files_found={gt_done}")
-
+            for path in expected_ref_mask_files:
+                print(
+                    f"Checking reference mask at {shorten_path(path)}: "
+                    f"exists={path.exists()}"
+                )
     if verbose:
-        print(f"Preprocessing check for {case_name}: CT={ct_done}, PT={pt_done}, GT={gt_done}")
+        print(
+            f"Preprocessing check for {case_name}: "
+            f"CT={ct_done}, PT={pt_done}, RefMask={ref_mask_done}"
+        )
 
-    return ct_done, pt_done, gt_done
+    return ct_done, pt_done, ref_mask_done
 
 def find_predicted(list_of_lists_prepro, 
                    output_pred_dir, 
@@ -396,68 +482,87 @@ def find_predicted(list_of_lists_prepro,
 
 def handle_dicoms(not_preprocessed_case_dirs,
                     output_prepro_dir,
-                    rtstruct_processing, 
+                    ref_mask_processing, 
                     output_dir_structs, 
-                    output_dir_gts, 
+                    output_dir_ref_segs, 
                     verbose, 
                     overwrite, 
                     delete_structs_dir):
     # Make dir to store pre-processed NIfTIs in
-    case_dict = defaultdict(list)
+    Path(output_prepro_dir).mkdir(parents=True, exist_ok=True)
+    list_of_lists = []
 
     if not not_preprocessed_case_dirs:
-        print(f"No case directories found. Nothing to process.")
+        print(f"No study directories found. Nothing to process.")
         return []
 
-    for case_dir in tqdm(not_preprocessed_case_dirs, desc="Pre-processing DICOM cases"):
-        case_name = case_dir.name
-        print(f"Processing case: {case_name}")
+    for case_dir, study_dir, study_identifier, needs_image_prepro, needs_ref_mask_pro in tqdm(not_preprocessed_case_dirs, desc="Pre-processing DICOM studies"):
+        print(f"Processing study: {study_identifier}")
         if verbose:
             print("="*60)
-            print(f"\nCase: {case_name}")
+            print(f"\nStudy: {study_identifier}")
             print("="*60)
 
-        for study_dir in case_dir.iterdir():
-            if not study_dir.is_dir():
-                print(f"Skipping {shorten_path(study_dir)}: not a directory.")
-                continue
+        dicom_series = get_modality_dirs_and_validate_pet(study_dir,
+                                                            output_dir=output_prepro_dir,
+                                                            verbose=verbose)
+        if dicom_series is None:
+            continue
 
-            dicom_series = get_modality_dirs_and_validate_pet(study_dir,
-                                                                output_dir=output_prepro_dir,
-                                                                verbose=verbose)
-            if dicom_series is None:
-                continue
+        ref_mask_modality = (
+            "RTSTRUCT" if dicom_series.get("RTSTRUCT")
+            else "SEG" if dicom_series.get("SEG")
+            else None
+        )
 
-            ct_path = Path(f"{output_prepro_dir}/{case_name}_0000.nii.gz")
-            pt_path = Path(f"{output_prepro_dir}/{case_name}_0001.nii.gz")
-            sizes = {}
-            spacings = {}
+        ct_path = Path(output_prepro_dir) / f"{study_identifier}_0000.nii.gz"
+        pt_path = Path(output_prepro_dir) / f"{study_identifier}_0001.nii.gz"
+        sizes = {}
+        spacings = {}
 
-            if 'CT' in dicom_series:
-                process_dicom(dicom_series, 'CT', ct_path, sizes, spacings, verbose)
+        if 'CT' in dicom_series and needs_image_prepro:
+            process_dicom(dicom_series, 'CT', ct_path, sizes, spacings, verbose)
 
-            if 'PT' in dicom_series:
-                process_dicom(dicom_series, 'PT', pt_path, sizes, spacings, verbose)
+        if 'PT' in dicom_series and needs_image_prepro:
+            process_dicom(dicom_series, 'PT', pt_path, sizes, spacings, verbose)
 
-            if rtstruct_processing:
-                process_rtstruct(dicom_series, study_dir, case_name, output_dir_structs, output_dir_gts, verbose)
+        if ref_mask_processing and needs_ref_mask_pro:
+            process_reference_mask_dicom(dicom_series, 
+                                        study_dir, 
+                                        study_identifier, 
+                                        output_dir_structs, 
+                                        output_dir_ref_segs, 
+                                        ref_mask_modality,
+                                        verbose)
+            if ref_mask_modality == 'SEG' or delete_structs_dir:
+                    study_struct_dir = Path(output_dir_structs) / study_identifier
+                    if study_struct_dir.exists():
+                        shutil.rmtree(study_struct_dir)
 
-            if 'CT' in sizes and 'PT' in sizes and (sizes['CT'] != sizes['PT']) and (spacings['CT'] != spacings['PT']):
-                print(f"WARNING: CT and PET sizes/spacings ({sizes['CT']} | {sizes['PT']})/({spacings['CT']} | {spacings['PT']}) do not match for {case_name}. Resampling required.")
-                resample_ct_to_pet(ct_path, pt_path, verbose)
+                        if verbose:
+                            print(
+                                f"Deleted intermediate {ref_mask_modality} directory "
+                                f"{shorten_path(study_struct_dir)}"
+                            )
 
-            # Add preprocessed paths to case_dict - CURRENTLY ASSUMES ONE STUDY PER CASE
-            case_dict[case_name].extend([str(ct_path), str(pt_path)])
+        if 'CT' in sizes and 'PT' in sizes and (sizes['CT'] != sizes['PT'] or spacings['CT'] != spacings['PT']):
+            print(f"WARNING: CT and PET sizes/spacings ({sizes['CT']} | {sizes['PT']})/({spacings['CT']} | {spacings['PT']}) do not match for {study_identifier}. Resampling required.")
+            resample_ct_to_pet(ct_path, pt_path, verbose)
 
-    # Optionally delete the intermediate output_dir_struct
-    if delete_structs_dir:
+        # Keep one CT/PET pair per study so inference and post-processing can identify each study using its case-study filename prefix.
+        if ct_path.exists() and pt_path.exists():
+            list_of_lists.append([str(ct_path), str(pt_path)])
+        else:
+            print(f"Warning: Missing preprocessed CT/PET for {study_identifier}. Skipping.")
+
+    # Potentially delete the intermediate output_dir_struct (always if 'SEG' was used, optionally if 'RTSTRUCT' was used)
+    if (delete_structs_dir and Path(output_dir_structs).exists()) or delete_structs_dir is None:
         shutil.rmtree(output_dir_structs)
         if verbose:
-            print(f"Deleted intermediate RTSTRUCT output directory {shorten_path(output_dir_structs)}")
+            print(f"Deleted intermediate Reference Mask output directory {shorten_path(output_dir_structs)}")
 
-    list_of_lists = [sorted(files) for files in case_dict.values()]
     if not list_of_lists:
-        print(f"No valid PET/CT files collated from filtered case_dirs. Nothing to process.")
+        print(f"No valid PET/CT studies collated from filtered study directories. Nothing to process.")
     return list_of_lists
 
 def dicom_to_nifti(dicom_dir: str,
@@ -558,7 +663,7 @@ def process_dicom(dicom_series,
     spacings[modality] = spacing
 
 
-# RTSTRUCT HANDLING
+# REFERENCE (RTSTRUCT/SEG) HANDLING
 
 def extract_dir_distinguisher(rtstruct_dirs):
     """
@@ -608,81 +713,100 @@ def extract_dir_distinguisher(rtstruct_dirs):
     
     return distinguishers
 
-def process_rtstruct(dicom_series, 
-                        study_dir, 
-                        case_name,
-                        output_dir_structs, 
-                        output_dir_gts,
-                        verbose=False
-                        ):
-    ct_dir = dicom_series['CT'][0]
+def process_reference_mask_dicom(dicom_series, 
+                            study_dir, 
+                            case_name,
+                            output_dir_structs, 
+                            output_dir_ref_segs,
+                            ref_mask_modality,
+                            verbose=False
+                            ):
+    """Process reference mask DICOM files."""
+    ct_dir = dicom_series.get('CT', [None])[0]
     ct_dcm = next(ct_dir.glob("*.dcm"), None)
 
-    rtstruct_data = dicom_series['RTSTRUCT'] if 'RTSTRUCT' in dicom_series else []
-    if not rtstruct_data:
-        print(f"No RTSTRUCT DICOM directories found for {case_name}. Skipping GT generation.")
+    if ref_mask_modality == "RTSTRUCT":
+        ref_mask_data = dicom_series['RTSTRUCT']
+    elif ref_mask_modality == "SEG":
+        ref_mask_data = dicom_series['SEG']
+    else:
+        if verbose:
+            print(f"No reference mask DICOM directories (RTSTRUCT or SEG) found for {case_name}. Skipping GT generation.")
         return
-    print(f"Found {len(rtstruct_data)} RTSTRUCT DICOM directory(ies) for {case_name}.")
+    if verbose:
+        print(f"Found {len(ref_mask_data)} {ref_mask_modality} DICOM directory(ies) for {case_name}.")
 
-    rtstruct_dirs = []
+    ref_mask_dirs = []
     # Extract the series of RTSTRUCT directories
-    for i in range(len(rtstruct_data)):
-        rtstruct_dir = Path(rtstruct_data[i][0])
-        print(f"  RTSTRUCT directory {i+1}: {shorten_path(rtstruct_dir)}")
-        rtstruct_dirs.append(rtstruct_dir)
+    for i in range(len(ref_mask_data)):
+        ref_mask_dir = Path(ref_mask_data[i][0])
+        print(f"  {ref_mask_modality} directory {i+1}: {shorten_path(ref_mask_dir)}")
+        ref_mask_dirs.append(ref_mask_dir)
     
     # Extract distinguishers for organizing output
-    print(f"Processing {len(rtstruct_dirs)} RTSTRUCT(s) for case {case_name}")
-    distinguishers = extract_dir_distinguisher(rtstruct_dirs)
+    print(f"Processing {len(ref_mask_dirs)} {ref_mask_modality}(s) for case {case_name}")
+    distinguishers = extract_dir_distinguisher(ref_mask_dirs)
     
     # Process each RTSTRUCT directory
-    for rt_dir_idx, rt_dir in enumerate(rtstruct_dirs):
-        rt_dcm = next(rt_dir.glob("*.dcm"), None)
+    for ref_mask_dir_idx, ref_mask_dir in enumerate(ref_mask_dirs):
+        ref_mask_dcm = next(ref_mask_dir.glob("*.dcm"), None)
         
-        if rt_dcm is None:
-            print(f"No RTSTRUCT DICOM file found in {shorten_path(rt_dir)}. Skipping this RTSTRUCT.")
+        if ref_mask_dcm is None:
+            print(f"No {ref_mask_modality} DICOM file found in {shorten_path(ref_mask_dir)}. Skipping this {ref_mask_modality}.")
             continue
         
         # Create output subdirectory based on distinguisher
-        distinguisher = distinguishers[rt_dir]
+        distinguisher = distinguishers[ref_mask_dir]
         if distinguisher:
-            output_dir_struct = output_dir_structs / case_name / f"rtstruct_{distinguisher}"
+            output_dir_struct = output_dir_structs / case_name / f"{ref_mask_modality}_{distinguisher}"
+            # Save GT with distinguisher in filename if multiple RTSTRUCTs
+            ref_mask_path = output_dir_ref_segs / f"{case_name}_{distinguisher}.nii.gz"
         else:
             # Fallback if only one RTSTRUCT
             output_dir_struct = output_dir_structs / case_name
+            ref_mask_path = output_dir_ref_segs / f"{case_name}.nii.gz"
         
-        output_dir_structs.mkdir(parents=True, exist_ok=True)
-        output_dir_gts.mkdir(parents=True, exist_ok=True)
-        output_dir_struct.mkdir(parents=True, exist_ok=True)
+        # output_dir_structs.mkdir(parents=True, exist_ok=True)
+        output_dir_ref_segs.mkdir(parents=True, exist_ok=True)
+        if ref_mask_modality == "RTSTRUCT":
+            output_dir_struct.mkdir(parents=True, exist_ok=True)
         
         if verbose:
-            print(f"Processing RTSTRUCT {rt_dir_idx+1}/{len(rtstruct_dirs)} for {case_name}")
+            print(f"Processing {ref_mask_modality} {ref_mask_dir_idx+1}/{len(ref_mask_dirs)} for {case_name}")
             print(f"  Using CT from {shorten_path(ct_dcm)}")
-            print(f"  Using RTSTRUCT from {shorten_path(rt_dcm)}")
-            print(f"  Output dir: {shorten_path(output_dir_struct)}")
-        
-        # Convert RTSTRUCT to NIfTI
-        plastimatch_rtstruct_to_nifti(
-            ct_dcm=ct_dcm,
-            ct_dir=ct_dir,
-            rt_dcm=rt_dcm,
-            output_dir_struct=output_dir_struct,
-            rename_map=None
-        )
+            print(f"  Using {ref_mask_modality} from {shorten_path(ref_mask_dcm)}")
+            print(f"  Output reference mask path: {shorten_path(ref_mask_path)}")
+            if ref_mask_modality == "RTSTRUCT":
+                print(f"  Output dir: {shorten_path(output_dir_struct)}")
 
-        # Save GT with distinguisher in filename if multiple RTSTRUCTs
-        if distinguisher:
-            gt_dest = output_dir_gts / f"{case_name}_{distinguisher}.nii.gz"
-        else:
-            gt_dest = output_dir_gts / f"{case_name}.nii.gz"
+        if ref_mask_modality == "RTSTRUCT":
+            # Convert RTSTRUCT to NIfTI
+            plastimatch_rtstruct_to_nifti(
+                ct_dcm=ct_dcm,
+                ct_dir=ct_dir,
+                rt_dcm=ref_mask_dcm,
+                output_dir_struct=output_dir_struct,
+                rename_map=None,
+                verbose=verbose
+            )
+        elif ref_mask_modality == "SEG":
+            # Convert SEG DICOM to NIfTI
+            seg_dicom_to_nifti(
+                ref_mask_dcm,
+                ref_mask_path,
+                verbose=verbose
+            )
+            if not ref_mask_path.exists():
+                print(f"Warning: Failed to convert SEG DICOM to NIfTI for {case_name}. Skipping this {ref_mask_modality}.")
+            continue
 
         # Discover total_tumor_burden mask (for fallback and reference geometry)
-        gt_files = list(output_dir_struct.glob("*total_tumor_burden*.nii.gz"))
-        if not gt_files:
-            gt_files = list(output_dir_struct.glob("*ttb*.nii.gz"))
-        if not gt_files:
-            gt_files = list(output_dir_struct.glob("*TTB*.nii.gz"))
-        if len(gt_files) > 1:
+        ref_mask_files = list(output_dir_struct.glob("*total_tumor_burden*.nii.gz"))
+        if not ref_mask_files:
+            ref_mask_files = list(output_dir_struct.glob("*ttb*.nii.gz"))
+        if not ref_mask_files:
+            ref_mask_files = list(output_dir_struct.glob("*TTB*.nii.gz"))
+        if len(ref_mask_files) > 1:
             print(f"Warning: Multiple total_tumor_burden masks found. Using the first one as reference/fallback.")
 
         # Prefer creating TTB from individual lesion masks
@@ -690,99 +814,29 @@ def process_rtstruct(dicom_series,
         if lesion_files:
             if verbose:
                 print(f"Found {len(lesion_files)} lesion mask(s) for {case_name}. Combining into TTB mask.")
-
-            lesion_ref_img = sitk.ReadImage(str(lesion_files[0]))
-
-            def _geom_close(img_a, img_b, spacing_atol=1e-4, origin_atol=1e-2, direction_atol=1e-6):
-                return (
-                    img_a.GetSize() == img_b.GetSize()
-                    and np.allclose(img_a.GetSpacing(), img_b.GetSpacing(), atol=spacing_atol)
-                    and np.allclose(img_a.GetOrigin(), img_b.GetOrigin(), atol=origin_atol)
-                    and np.allclose(img_a.GetDirection(), img_b.GetDirection(), atol=direction_atol)
-                )
-
-            # Use TTB reference only when it is geometrically consistent with lesion masks.
-            # Otherwise use lesion grid to avoid slice fragmentation from coarse/misaligned resampling.
-            if gt_files:
-                ttb_ref_img = sitk.ReadImage(str(gt_files[0]))
-                if _geom_close(ttb_ref_img, lesion_ref_img):
-                    ref_img = ttb_ref_img
-                    if verbose:
-                        print(f"  Using reference grid from {gt_files[0].name} (geometry matches lesion masks)")
-                else:
-                    ref_img = lesion_ref_img
-                    print(
-                        f"Warning: TTB reference geometry differs from lesion masks for {case_name}. "
-                        f"Using lesion reference grid ({lesion_files[0].name}) to preserve lesion continuity."
-                    )
-            else:
-                ref_img = lesion_ref_img
-                if verbose:
-                    print(f"  No TTB file found. Using reference grid from {lesion_files[0].name}")
-
-            combined_arr = np.zeros_like(sitk.GetArrayFromImage(ref_img), dtype=bool)
-
-            for lesion_file in lesion_files:
-                lesion_img = sitk.ReadImage(str(lesion_file))
-
-                # Resample lesion mask to reference grid when geometry differs
-                same_geometry = _geom_close(lesion_img, ref_img)
-                if not same_geometry:
-                    if verbose:
-                        print(f"  Resampling {lesion_file.name} to reference geometry")
-                    lesion_img = sitk.Resample(
-                        lesion_img,
-                        ref_img,
-                        sitk.Transform(),
-                        sitk.sitkNearestNeighbor,
-                        0,
-                        sitk.sitkUInt8
-                    )
-
-                lesion_arr = sitk.GetArrayFromImage(lesion_img) > 0
-                combined_arr = np.logical_or(combined_arr, lesion_arr)
-
-            combined_img = sitk.GetImageFromArray(combined_arr.astype(np.uint8))
-            combined_img.CopyInformation(ref_img)
-
-            # Conservative robustness step for sparse RTSTRUCT contours:
-            # if foreground exists on non-consecutive z-slices, close only along z
-            # with a small kernel (~3 mm) to bridge minor missing-slice gaps.
-            fg_slices = np.where(np.any(combined_arr, axis=(1, 2)))[0]
-            if len(fg_slices) > 1:
-                z_gaps = np.diff(fg_slices) - 1
-                if np.any(z_gaps > 0):
-                    z_spacing_mm = float(ref_img.GetSpacing()[2])
-                    z_radius = max(1, int(round(3.0 / max(z_spacing_mm, 1e-6))))
-                    z_radius = min(z_radius, 3)  # keep conservative
-                    if verbose:
-                        print(
-                            f"  Detected sparse z-slice occupancy (max missing gap: {int(np.max(z_gaps))} slices). "
-                            f"Applying conservative z-only binary closing (radius={z_radius})."
-                        )
-                    combined_img = sitk.BinaryMorphologicalClosing(
-                        combined_img,
-                        [0, 0, z_radius],
-                        sitk.sitkBall,
-                    )
-                    combined_img = sitk.Cast(combined_img > 0, sitk.sitkUInt8)
-
-            sitk.WriteImage(combined_img, str(gt_dest))
+            
+            lesion_masks_to_total_tumor_burden(lesion_files, 
+                                               ref_mask_files, 
+                                               ref_mask_dir, 
+                                               case_name, 
+                                               ref_mask_modality,
+                                               verbose)
         else:
             # Fallback: use total_tumor_burden mask if no lesion masks are present
-            if not gt_files:
-                print(f"Warning: No *_lesion.nii.gz files and no total_tumor_burden mask found for {case_name} from RTSTRUCT {distinguisher}")
+            if not ref_mask_files:
+                print(f"Warning: No *_lesion.nii.gz files and no total_tumor_burden mask found for {case_name} from {ref_mask_modality} {distinguisher}")
                 continue
-            shutil.copy(gt_files[0], gt_dest)
+            shutil.copy(ref_mask_files[0], ref_mask_dir)
 
         if verbose:
-            print(f"Copied GT mask to {shorten_path(gt_dest)}")
+            print(f"Copied reference mask to {shorten_path(ref_mask_dir)}")
 
 def plastimatch_rtstruct_to_nifti(ct_dcm, 
                                   ct_dir,
                                   rt_dcm, 
                                   output_dir_struct,
-                                  rename_map=None):
+                                  rename_map=None,
+                                  verbose=False):
     ct_dcm = Path(ct_dcm)
     ct_dir = Path(ct_dir) # Not used currently, but kept for potential future use
     rt_dcm = Path(rt_dcm)
@@ -821,6 +875,133 @@ def plastimatch_rtstruct_to_nifti(ct_dcm,
 
         if original_filename != new_name:
             file.rename(new_path)
+
+def seg_dicom_to_nifti(seg_dcm,
+                       ref_mask_dir,
+                       verbose=False):
+
+    seg_dcm = Path(seg_dcm)
+    ref_mask_dir = Path(ref_mask_dir)
+
+    # Read DICOM SEG
+    dcm = pydicom.dcmread(str(seg_dcm))
+
+    if dcm.Modality != "SEG":
+        print(f"Warning: Expected SEG modality, got {dcm.Modality}. Cancelling processing {seg_dcm.name}.")
+        return None
+
+    if dcm.SegmentationType != "BINARY":
+        print(f"Warning: Expected BINARY segmentation type, got {dcm.SegmentationType}. Cancelling processing {seg_dcm.name}.")
+        return None
+    
+    # Expect a single TTB segment
+    if len(dcm.SegmentSequence) != 1:
+        print(
+            f"Warning: Expected one TTB segment, found {len(dcm.SegmentSequence)} in "
+            f"{seg_dcm.name}. Cancelling processing."
+        )
+        return None
+    
+    # Decode SEG
+    reader = pydicom_seg.MultiClassReader()
+    result = reader.read(dcm)
+    # Convert to binary SimpleITK image
+    mask_img = sitk.Cast(result.image > 0, sitk.sitkUInt8)
+
+    # Save using the existing TTB naming convention
+    # output_path = ref_mask_dir / "total_tumor_burden.nii.gz"
+    sitk.WriteImage(mask_img, str(ref_mask_dir))
+
+    if verbose:
+        print(f"Saved TTB image to {ref_mask_dir}")
+
+    return ref_mask_dir
+    
+
+def lesion_masks_to_total_tumor_burden(lesion_files, 
+                                        gt_files, 
+                                        gt_dest,
+                                        case_name,
+                                        seg_modality,
+                                        verbose=False):
+    lesion_ref_img = sitk.ReadImage(str(lesion_files[0]))
+
+    def _geom_close(img_a, img_b, spacing_atol=1e-4, origin_atol=1e-2, direction_atol=1e-6):
+        return (
+            img_a.GetSize() == img_b.GetSize()
+            and np.allclose(img_a.GetSpacing(), img_b.GetSpacing(), atol=spacing_atol)
+            and np.allclose(img_a.GetOrigin(), img_b.GetOrigin(), atol=origin_atol)
+            and np.allclose(img_a.GetDirection(), img_b.GetDirection(), atol=direction_atol)
+        )
+
+    # Use TTB reference only when it is geometrically consistent with lesion masks.
+    # Otherwise use lesion grid to avoid slice fragmentation from coarse/misaligned resampling.
+    if gt_files:
+        ttb_ref_img = sitk.ReadImage(str(gt_files[0]))
+        if _geom_close(ttb_ref_img, lesion_ref_img):
+            ref_img = ttb_ref_img
+            if verbose:
+                print(f"  Using reference grid from {gt_files[0].name} (geometry matches lesion masks)")
+        else:
+            ref_img = lesion_ref_img
+            if verbose:
+                print(
+                    f"Warning: TTB reference geometry differs from lesion masks for {case_name}. "
+                    f"Using lesion reference grid ({lesion_files[0].name}) to preserve lesion continuity."
+                )
+    else:
+        ref_img = lesion_ref_img
+        if verbose:
+            print(f"  No TTB file found. Using reference grid from {lesion_files[0].name}")
+
+    combined_arr = np.zeros_like(sitk.GetArrayFromImage(ref_img), dtype=bool)
+
+    for lesion_file in lesion_files:
+        lesion_img = sitk.ReadImage(str(lesion_file))
+
+        # Resample lesion mask to reference grid when geometry differs
+        same_geometry = _geom_close(lesion_img, ref_img)
+        if not same_geometry:
+            if verbose:
+                print(f"  Resampling {lesion_file.name} to reference geometry")
+            lesion_img = sitk.Resample(
+                lesion_img,
+                ref_img,
+                sitk.Transform(),
+                sitk.sitkNearestNeighbor,
+                0,
+                sitk.sitkUInt8
+            )
+
+        lesion_arr = sitk.GetArrayFromImage(lesion_img) > 0
+        combined_arr = np.logical_or(combined_arr, lesion_arr)
+
+    combined_img = sitk.GetImageFromArray(combined_arr.astype(np.uint8))
+    combined_img.CopyInformation(ref_img)
+
+    if seg_modality == "RTSTRUCT":
+        # Conservative robustness step for sparse RTSTRUCT contours:
+        # if foreground exists on non-consecutive z-slices, close only along z with a small kernel (~3 mm) to bridge minor missing-slice gaps.
+        fg_slices = np.where(np.any(combined_arr, axis=(1, 2)))[0]
+        if len(fg_slices) > 1:
+            z_gaps = np.diff(fg_slices) - 1
+            if np.any(z_gaps > 0):
+                z_spacing_mm = float(ref_img.GetSpacing()[2])
+                z_radius = max(1, int(round(3.0 / max(z_spacing_mm, 1e-6))))
+                z_radius = min(z_radius, 3)  # keep conservative
+                if verbose:
+                    print(
+                        f"  Detected sparse z-slice occupancy (max missing gap: {int(np.max(z_gaps))} slices). "
+                        f"Applying conservative z-only binary closing (radius={z_radius})."
+                    )
+                combined_img = sitk.BinaryMorphologicalClosing(
+                    combined_img,
+                    [0, 0, z_radius],
+                    sitk.sitkBall,
+                )
+                combined_img = sitk.Cast(combined_img > 0, sitk.sitkUInt8)
+
+    sitk.WriteImage(combined_img, str(gt_dest))
 
 # NIfTI HANDLING
 
@@ -1053,7 +1234,7 @@ def get_modality_dirs_and_validate_pet(study_dir,
 
         # Store modalities: CT/PT as single tuple, RTSTRUCT as list of tuples
         if modality is not None:
-            if modality == "RTSTRUCT":
+            if modality in {"RTSTRUCT", "SEG"}:
                 # Append to list for RTSTRUCT (supports multiple)
                 dicom_series[modality].append((dicom_dir, representative_ds))
             else:
@@ -1104,7 +1285,7 @@ def get_dicom_dir_and_type(dir):
             try:
                 ds = pydicom.dcmread(f, stop_before_pixels=True)
                 modality = getattr(ds, 'Modality', '').upper()
-                if modality in ('CT', 'PT', 'RTSTRUCT'):
+                if modality in ('CT', 'PT', 'RTSTRUCT', 'SEG'):
                     _add(modality, p)
             except Exception:
                 continue
@@ -1126,7 +1307,7 @@ def get_dicom_dir_and_type(dir):
             try:
                 ds = pydicom.dcmread(file, stop_before_pixels=True)
                 modality = getattr(ds, 'Modality', '').upper()
-                if modality in ('CT', 'PT', 'RTSTRUCT'):
+                if modality in ('CT', 'PT', 'RTSTRUCT', 'SEG'):
                     _add(modality, sub_dir)
                     found_modality = modality
                     # For RTSTRUCT keep ALL directories (don't filter to just one)
@@ -1144,7 +1325,7 @@ def get_dicom_dir_and_type(dir):
                 try:
                     ds = pydicom.dcmread(file, stop_before_pixels=True)
                     modality = getattr(ds, 'Modality', '').upper()
-                    if modality in ('CT', 'PT', 'RTSTRUCT'):
+                    if modality in ('CT', 'PT', 'RTSTRUCT', 'SEG'):
                         _add(modality, sub_dir)
                         # If CT or PT found, we can stop scanning this subdir
                         if modality in ('CT', 'PT'):
@@ -1176,7 +1357,7 @@ def get_dicom_dir_and_type(dir):
                 try:
                     ds = pydicom.dcmread(file, stop_before_pixels=True)
                     modality = getattr(ds, 'Modality', '').upper()
-                    if modality in ('CT', 'PT', 'RTSTRUCT'):
+                    if modality in ('CT', 'PT', 'RTSTRUCT', 'SEG'):
                         _add(modality, child)
                         found_mod_child = modality
                         if modality in ('CT', 'PT'):
@@ -1191,7 +1372,7 @@ def get_dicom_dir_and_type(dir):
                     try:
                         ds = pydicom.dcmread(file, stop_before_pixels=True)
                         modality = getattr(ds, 'Modality', '').upper()
-                        if modality in ('CT', 'PT', 'RTSTRUCT'):
+                        if modality in ('CT', 'PT', 'RTSTRUCT', 'SEG'):
                             _add(modality, child)
                             if modality in ('CT', 'PT'):
                                 break
@@ -1203,7 +1384,7 @@ def get_dicom_dir_and_type(dir):
         # Re-order modality lists so the directory with the most files is first.
         # BUT: for RTSTRUCT, keep ALL directories (don't filter to just one)
         for modality, dirs in list(dicom_map.items()):
-            if len(dirs) > 1 and modality != 'RTSTRUCT':  # Only filter non-RTSTRUCT
+            if len(dirs) > 1 and modality not in ('RTSTRUCT', 'SEG'):  # Only filter non-RTSTRUCT and non-SEG
                 counts = []
                 for d in dirs:
                     try:
@@ -1226,6 +1407,9 @@ def get_dicom_dir_and_type(dir):
             elif modality == 'RTSTRUCT' and len(dirs) > 1:
                 # For RTSTRUCT, keep all directories and print info
                 print(f"[INFO] Multiple RTSTRUCT dirs found for {shorten_path(p)}: {[shorten_path(Path(x)) for x in dirs]}")
+            elif modality == 'SEG' and len(dirs) > 1:
+                # For SEG, keep all directories and print info
+                print(f"[INFO] Multiple SEG dirs found for {shorten_path(p)}: {[shorten_path(Path(x)) for x in dirs]}")
 
         summary = {k: [shorten_path(Path(p)) for p in v] for k, v in dicom_map.items()}
         # print(f"[DEBUG] DICOM mapping for {shorten_path(p)}: {summary}")
